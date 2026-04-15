@@ -181,9 +181,12 @@ impl StateMachine<'_> {
             if !self.config.color_only {
                 writeln!(self.painter.writer)?;
             }
+            let code_fragment = self
+                .resolved_hunk_header_code_fragment(parsed_hunk_header)
+                .unwrap_or_else(|| code_fragment.clone());
 
             write_line_of_code_with_optional_path_and_line_number(
-                code_fragment,
+                &code_fragment,
                 line_numbers_and_hunk_lengths,
                 None,
                 &mut self.painter,
@@ -206,6 +209,32 @@ impl StateMachine<'_> {
         };
         self.painter.set_highlighter();
         Ok(true)
+    }
+
+    fn resolved_hunk_header_code_fragment(
+        &mut self,
+        parsed_hunk_header: &ParsedHunkHeader,
+    ) -> Option<String> {
+        if !self.config.hunk_header_scope_config.enabled {
+            return None;
+        }
+
+        let plus_line_number = parsed_hunk_header
+            .line_numbers_and_hunk_lengths
+            .last()
+            .map(|(line_number, _)| *line_number)?;
+        let display_file = if self.plus_file == "/dev/null" {
+            &self.minus_file
+        } else {
+            &self.plus_file
+        };
+
+        Some(
+            self.hunk_header_scope_resolver
+                .as_mut()
+                .and_then(|resolver| resolver.resolve(display_file, plus_line_number, self.config))
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -437,7 +466,23 @@ fn write_to_output_buffer(
 pub mod tests {
     use super::*;
     use crate::ansi::strip_ansi_codes;
+    use crate::handlers::hunk_header_scope::{HunkHeaderScopeResolver, ScopeProvider};
     use crate::tests::integration_test_utils;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    struct StaticScopeProvider {
+        scopes: HashMap<(PathBuf, usize), Option<String>>,
+    }
+
+    impl ScopeProvider for StaticScopeProvider {
+        fn resolve(&mut self, path: &Path, line_number: usize) -> Option<String> {
+            self.scopes
+                .get(&(path.to_path_buf(), line_number))
+                .cloned()
+                .flatten()
+        }
+    }
 
     #[test]
     fn test_parse_hunk_header() {
@@ -661,6 +706,43 @@ pub mod tests {
             integration_test_utils::run_delta(GIT_LOG_OUTPUT_WITH_NOT_A_HUNK_HEADER, &config);
         let output = strip_ansi_codes(&output);
         assert!(output.contains("@@@2021-12-05"));
+    }
+
+    #[test]
+    fn test_resolved_hunk_header_code_fragment_uses_scope_provider() {
+        let config = integration_test_utils::make_config_from_args(&["--hunk-header-scope-aware"]);
+        let parsed_hunk_header = parse_hunk_header("@@ -1,2 +1,2 @@ fn raw_hint()\n").unwrap();
+        let mut machine = StateMachine::new(&mut std::io::sink(), &config);
+        let path = std::env::current_dir().unwrap().join("Cargo.toml");
+        let mut scopes = HashMap::new();
+        scopes.insert((path, 1), Some(" CargoManifest".into()));
+        machine.plus_file = "Cargo.toml".into();
+        machine.hunk_header_scope_resolver = Some(HunkHeaderScopeResolver::for_testing(Box::new(
+            StaticScopeProvider { scopes },
+        )));
+
+        assert_eq!(
+            machine.resolved_hunk_header_code_fragment(&parsed_hunk_header),
+            Some(" CargoManifest".into())
+        );
+    }
+
+    #[test]
+    fn test_resolved_hunk_header_code_fragment_is_empty_when_scope_missing() {
+        let config = integration_test_utils::make_config_from_args(&["--hunk-header-scope-aware"]);
+        let parsed_hunk_header = parse_hunk_header("@@ -1,2 +1,2 @@ fn raw_hint()\n").unwrap();
+        let mut machine = StateMachine::new(&mut std::io::sink(), &config);
+        machine.plus_file = "Cargo.toml".into();
+        machine.hunk_header_scope_resolver = Some(HunkHeaderScopeResolver::for_testing(Box::new(
+            StaticScopeProvider {
+                scopes: HashMap::new(),
+            },
+        )));
+
+        assert_eq!(
+            machine.resolved_hunk_header_code_fragment(&parsed_hunk_header),
+            Some(String::new())
+        );
     }
 
     const GIT_LOG_OUTPUT_WITH_NOT_A_HUNK_HEADER: &str = "\

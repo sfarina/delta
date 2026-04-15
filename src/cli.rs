@@ -400,6 +400,25 @@ pub struct Opt {
     /// to remove the hunk header section from the output.
     pub hunk_header_style: String,
 
+    #[arg(long = "hunk-header-scope-aware")]
+    /// Resolve hunk headers to the containing scope using an external language server.
+    ///
+    /// When enabled, delta replaces the raw trailing hunk fragment from git with the enclosing
+    /// symbol name reported by the configured scope command. If no containing scope is found, then
+    /// no code fragment is displayed. The default scope command targets `ctags-lsp`.
+    pub hunk_header_scope_aware: bool,
+
+    #[arg(
+        long = "hunk-header-scope-command",
+        default_value = "ctags-lsp",
+        value_name = "CMD"
+    )]
+    /// Command used to resolve the containing scope for hunk headers.
+    ///
+    /// This command is started on demand and spoken to over stdio using LSP
+    /// `textDocument/documentSymbol` requests.
+    pub hunk_header_scope_command: String,
+
     #[arg(long = "hunk-label", default_value = "", value_name = "STRING")]
     /// Text to display before a hunk header.
     ///

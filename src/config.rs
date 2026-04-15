@@ -18,6 +18,7 @@ use crate::git_config::GitConfig;
 use crate::handlers;
 use crate::handlers::blame::parse_blame_line_numbers;
 use crate::handlers::blame::BlameLineNumbers;
+use crate::handlers::hunk_header_scope::HunkHeaderScopeConfig;
 use crate::minusplus::MinusPlus;
 use crate::paint::BgFillMethod;
 use crate::parse_styles;
@@ -84,6 +85,7 @@ pub struct Config {
     pub hunk_header_style_include_file_path: HunkHeaderIncludeFilePath,
     pub hunk_header_style_include_line_number: HunkHeaderIncludeLineNumber,
     pub hunk_header_style_include_code_fragment: HunkHeaderIncludeCodeFragment,
+    pub hunk_header_scope_config: HunkHeaderScopeConfig,
     pub hunk_header_style: Style,
     pub hunk_label: String,
     pub hyperlinks_commit_link_format: Option<String>,
@@ -358,6 +360,10 @@ impl From<cli::Opt> for Config {
                 HunkHeaderIncludeCodeFragment::No
             } else {
                 HunkHeaderIncludeCodeFragment::Yes
+            },
+            hunk_header_scope_config: HunkHeaderScopeConfig {
+                enabled: opt.hunk_header_scope_aware,
+                command: opt.hunk_header_scope_command,
             },
             hyperlinks: opt.hyperlinks,
             hyperlinks_commit_link_format: opt.hyperlinks_commit_link_format,
