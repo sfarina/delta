@@ -507,7 +507,16 @@ pub mod tests {
                 .get(&(path.to_path_buf(), line_number))
                 .cloned()
                 .flatten()
-                .map(|scope| ScopePath::dot(vec![scope.trim().to_string()]))
+                .map(|scope| {
+                    ScopePath::dot(
+                        scope
+                            .trim()
+                            .split('.')
+                            .filter(|part| !part.is_empty())
+                            .map(|part| part.to_string())
+                            .collect(),
+                    )
+                })
         }
     }
 
@@ -823,6 +832,165 @@ index 1111111..2222222 100644
         let output = strip_ansi_codes(std::str::from_utf8(&output).unwrap());
         assert!(output.contains("4: main "), "{}", output);
         assert!(!output.contains("4: helper "), "{}", output);
+    }
+
+    #[test]
+    fn test_scope_aware_hunk_header_renders_rust_parent_path() {
+        let input = "\
+diff --git a/mini.rs b/mini.rs
+index 1111111..2222222 100644
+--- a/mini.rs
++++ b/mini.rs
+@@ -2,5 +2,5 @@ struct HunkHeaderScopeResolver;
+ impl HunkHeaderScopeResolver {
+     fn from_config() {
+-        let _x = 1;
++        let _x = 2;
+     }
+ }
+";
+        let output = render_scope_aware_test_hunk(
+            "mini.rs",
+            input,
+            &[
+                (3, "HunkHeaderScopeResolver".into()),
+                (4, "HunkHeaderScopeResolver.from_config".into()),
+            ],
+        );
+
+        assert!(
+            output.contains("2: HunkHeaderScopeResolver.from_config "),
+            "{}",
+            output
+        );
+    }
+
+    #[test]
+    fn test_scope_aware_hunk_header_renders_python_parent_path() {
+        let input = "\
+diff --git a/mini.py b/mini.py
+index 1111111..2222222 100644
+--- a/mini.py
++++ b/mini.py
+@@ -1,5 +1,5 @@
+ class Resolver:
+     def from_config(self):
+-        value = 1
++        value = 2
+         return value
+";
+        let output = render_scope_aware_test_hunk(
+            "mini.py",
+            input,
+            &[(2, "Resolver".into()), (3, "Resolver.from_config".into())],
+        );
+
+        assert!(output.contains("1: Resolver.from_config "), "{}", output);
+    }
+
+    #[test]
+    fn test_scope_aware_hunk_header_renders_toml_nested_table_path() {
+        let input = "\
+diff --git a/mini.toml b/mini.toml
+index 1111111..2222222 100644
+--- a/mini.toml
++++ b/mini.toml
+@@ -2,4 +2,4 @@ [tool.delta]
+ mode = \"test\"
+ 
+ [tool.delta.nested]
+-answer = 41
++answer = 42
+";
+        let output =
+            render_scope_aware_test_hunk("mini.toml", input, &[(5, "tool.delta.nested".into())]);
+
+        assert!(output.contains("2: delta.nested "), "{}", output);
+    }
+
+    #[test]
+    fn test_scope_aware_hunk_header_renders_markdown_heading_path() {
+        let input = "\
+diff --git a/mini.md b/mini.md
+index 1111111..2222222 100644
+--- a/mini.md
++++ b/mini.md
+@@ -1,5 +1,5 @@
+ # Title
+ 
+ ## Section
+ 
+-Some text.
+++More text.
+";
+        let output = render_scope_aware_test_hunk(
+            "mini.md",
+            input,
+            &[(3, "Title".into()), (5, "Title.Section".into())],
+        );
+
+        assert!(output.contains("1: Title.Section "), "{}", output);
+    }
+
+    #[test]
+    fn test_scope_aware_hunk_header_renders_yaml_nested_key_path() {
+        let input = "\
+diff --git a/mini.yaml b/mini.yaml
+index 1111111..2222222 100644
+--- a/mini.yaml
++++ b/mini.yaml
+@@ -1,3 +1,3 @@
+ root:
+   child:
+-    answer: 41
++    answer: 42
+";
+        let output =
+            render_scope_aware_test_hunk("mini.yaml", input, &[(3, "root.child.answer".into())]);
+
+        assert!(output.contains("1: child.answer "), "{}", output);
+    }
+
+    fn render_scope_aware_test_hunk(
+        file_name: &str,
+        input: &str,
+        scopes: &[(usize, String)],
+    ) -> String {
+        let mut config = integration_test_utils::make_config_from_args(&[
+            "--hunk-header-scope-aware",
+            "--hunk-header-decoration-style",
+            "omit",
+            "--hunk-header-style",
+            "line-number",
+            "--hunk-header-scope-max-depth",
+            "2",
+        ]);
+        let repo_root = std::env::temp_dir().join(format!(
+            "delta-hunk-header-scope-{}-{}",
+            std::process::id(),
+            file_name.replace('.', "_")
+        ));
+        fs::create_dir_all(&repo_root).unwrap();
+        fs::write(repo_root.join(file_name), "placeholder\n").unwrap();
+        config.cwd_of_delta_process = Some(repo_root.clone());
+        config.cwd_of_user_shell_process = Some(repo_root.clone());
+
+        let target_path = repo_root.join(file_name);
+        let scope_map = scopes
+            .iter()
+            .map(|(line_number, scope)| ((target_path.clone(), *line_number), Some(scope.clone())))
+            .collect::<HashMap<_, _>>();
+
+        let mut output = Vec::new();
+        let mut machine = StateMachine::new(&mut output, &config);
+        machine.hunk_header_scope_resolver = Some(HunkHeaderScopeResolver::for_testing(Box::new(
+            StaticScopeProvider { scopes: scope_map },
+        )));
+        machine
+            .consume_test(ByteLines::new(Cursor::new(input.as_bytes())))
+            .unwrap();
+
+        strip_ansi_codes(std::str::from_utf8(&output).unwrap())
     }
 
     const GIT_LOG_OUTPUT_WITH_NOT_A_HUNK_HEADER: &str = "\
