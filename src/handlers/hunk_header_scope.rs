@@ -13,10 +13,12 @@ use crate::utils::path;
 pub struct HunkHeaderScopeConfig {
     pub enabled: bool,
     pub command: String,
+    pub max_depth: usize,
 }
 
 pub struct HunkHeaderScopeResolver {
     provider: Box<dyn ScopeProvider>,
+    max_depth: usize,
 }
 
 impl HunkHeaderScopeResolver {
@@ -33,6 +35,7 @@ impl HunkHeaderScopeResolver {
                 Box::new(DirectCtagsScopeProvider::new("ctags".into())),
                 Box::new(YamlScopeProvider),
             ])),
+            max_depth: config.hunk_header_scope_config.max_depth,
         })
     }
 
@@ -44,17 +47,22 @@ impl HunkHeaderScopeResolver {
         if !path.is_file() {
             return None;
         }
-        self.provider.resolve(&path, line_number)
+        self.provider
+            .resolve(&path, line_number)
+            .map(|scope_path| scope_path.render(self.max_depth))
     }
 
     #[cfg(test)]
     pub fn for_testing(provider: Box<dyn ScopeProvider>) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            max_depth: 2,
+        }
     }
 }
 
 pub trait ScopeProvider {
-    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<String>;
+    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<ScopePath>;
 }
 
 struct ChainScopeProvider {
@@ -68,10 +76,11 @@ impl ChainScopeProvider {
 }
 
 impl ScopeProvider for ChainScopeProvider {
-    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<String> {
+    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<ScopePath> {
         self.providers
             .iter_mut()
-            .find_map(|provider| provider.resolve(path, line_number))
+            .filter_map(|provider| provider.resolve(path, line_number))
+            .max_by_key(|scope_path| scope_path.components.len())
     }
 }
 
@@ -80,7 +89,7 @@ struct CtagsLspScopeProvider {
     client: Option<LspClient>,
     disabled: bool,
     workspace_root: Option<PathBuf>,
-    symbols_by_path: HashMap<PathBuf, Option<Vec<DocumentSymbol>>>,
+    symbols_by_path: HashMap<PathBuf, Option<Vec<ScopePathRange>>>,
 }
 
 impl CtagsLspScopeProvider {
@@ -116,7 +125,7 @@ impl CtagsLspScopeProvider {
         self.client.as_mut()
     }
 
-    fn fetch_symbols(&mut self, path: &Path) -> Option<Vec<DocumentSymbol>> {
+    fn fetch_symbols(&mut self, path: &Path) -> Option<Vec<ScopePathRange>> {
         if let Some(cached) = self.symbols_by_path.get(path) {
             return cached.clone();
         }
@@ -132,10 +141,10 @@ impl CtagsLspScopeProvider {
 }
 
 impl ScopeProvider for CtagsLspScopeProvider {
-    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<String> {
+    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<ScopePath> {
         let target_line = line_number.saturating_sub(1);
         let symbols = self.fetch_symbols(path)?;
-        find_innermost_symbol_name(&symbols, target_line)
+        find_innermost_scope_path(&symbols, target_line)
     }
 }
 
@@ -192,27 +201,21 @@ impl DirectCtagsScopeProvider {
 }
 
 impl ScopeProvider for DirectCtagsScopeProvider {
-    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<String> {
+    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<ScopePath> {
         let tags = self.fetch_tags(path)?;
         let target_line = line_number;
         tags.iter()
-            .enumerate()
-            .filter(|(_, tag)| tag.line <= target_line)
-            .map(|(index, tag)| {
-                let next_start = tags.get(index + 1).map(|next| next.line).unwrap_or(usize::MAX);
-                (tag, next_start)
-            })
-            .filter(|(tag, next_start)| target_line < *next_start || tag.line == target_line)
-            .filter(|(tag, _)| ctags_tag_is_scope_candidate(tag))
-            .max_by_key(|(tag, _)| tag.line)
-            .map(|(tag, _)| format!(" {}", render_ctags_tag_name(tag)))
+            .filter(|tag| tag.line <= target_line)
+            .filter(|tag| ctags_tag_is_scope_candidate(tag))
+            .max_by_key(|tag| tag.line)
+            .map(|tag| scope_path_for_ctags_tag(tag, path))
     }
 }
 
 struct YamlScopeProvider;
 
 impl ScopeProvider for YamlScopeProvider {
-    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<String> {
+    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<ScopePath> {
         if !matches!(
             path.extension().and_then(|ext| ext.to_str()),
             Some("yaml" | "yml")
@@ -220,7 +223,10 @@ impl ScopeProvider for YamlScopeProvider {
             return None;
         }
         let contents = std::fs::read_to_string(path).ok()?;
-        resolve_yaml_scope(&contents, line_number).map(|scope| format!(" {}", scope))
+        resolve_yaml_scope(&contents, line_number).map(|components| ScopePath {
+            components,
+            separator: ScopeSeparator::Dot,
+        })
     }
 }
 
@@ -288,7 +294,7 @@ impl LspClient {
         Some(())
     }
 
-    fn document_symbols(&mut self, path: &Path) -> Option<Vec<DocumentSymbol>> {
+    fn document_symbols(&mut self, path: &Path) -> Option<Vec<ScopePathRange>> {
         let id = self.next_request_id();
         self.write_message(&json!({
             "jsonrpc": "2.0",
@@ -403,6 +409,47 @@ struct SymbolLocation {
     range: Range,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopePath {
+    components: Vec<String>,
+    separator: ScopeSeparator,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeSeparator {
+    Dot,
+    Markdown,
+}
+
+impl ScopePath {
+    #[cfg(test)]
+    pub fn dot(components: Vec<String>) -> Self {
+        Self {
+            components,
+            separator: ScopeSeparator::Dot,
+        }
+    }
+
+    fn render(&self, max_depth: usize) -> String {
+        let components = if max_depth == 0 || self.components.len() <= max_depth {
+            &self.components
+        } else {
+            &self.components[self.components.len() - max_depth..]
+        };
+        let separator = match self.separator {
+            ScopeSeparator::Dot => ".",
+            ScopeSeparator::Markdown => " > ",
+        };
+        format!(" {}", components.join(separator))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScopePathRange {
+    path: ScopePath,
+    range: Range,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct CtagsTag {
     name: String,
@@ -414,12 +461,13 @@ struct CtagsTag {
     scope_kind: Option<String>,
 }
 
-fn parse_document_symbols_result(result: &Value) -> Option<Vec<DocumentSymbol>> {
+fn parse_document_symbols_result(result: &Value) -> Option<Vec<ScopePathRange>> {
     let symbols = result.as_array()?;
     let first_symbol = symbols.first()?;
 
     if first_symbol.get("range").is_some() {
-        serde_json::from_value(result.clone()).ok()
+        let document_symbols: Vec<DocumentSymbol> = serde_json::from_value(result.clone()).ok()?;
+        Some(flatten_document_symbols(&document_symbols, &[]))
     } else if first_symbol.get("location").is_some() {
         let mut symbol_information: Vec<SymbolInformation> =
             serde_json::from_value(result.clone()).ok()?;
@@ -433,9 +481,11 @@ fn parse_document_symbols_result(result: &Value) -> Option<Vec<DocumentSymbol>> 
             symbol_information
                 .iter()
                 .enumerate()
-                .map(|(index, symbol)| DocumentSymbol {
-                    name: symbol.name.clone(),
-                    detail: None,
+                .map(|(index, symbol)| ScopePathRange {
+                    path: ScopePath {
+                        components: symbol_information_components(symbol),
+                        separator: ScopeSeparator::Dot,
+                    },
                     range: Range {
                         start: symbol.location.range.start.clone(),
                         end: Position {
@@ -446,7 +496,6 @@ fn parse_document_symbols_result(result: &Value) -> Option<Vec<DocumentSymbol>> 
                             character: usize::MAX,
                         },
                     },
-                    children: vec![],
                 })
                 .collect(),
         )
@@ -455,37 +504,98 @@ fn parse_document_symbols_result(result: &Value) -> Option<Vec<DocumentSymbol>> 
     }
 }
 
-fn find_innermost_symbol_name(symbols: &[DocumentSymbol], line: usize) -> Option<String> {
+fn find_innermost_scope_path(symbols: &[ScopePathRange], line: usize) -> Option<ScopePath> {
     symbols
         .iter()
-        .find_map(|symbol| find_in_symbol(symbol, line))
-        .map(render_symbol_name)
+        .filter(|symbol| symbol_contains_line(&symbol.range, line))
+        .max_by_key(|symbol| (symbol.path.components.len(), symbol.range.start.line))
+        .map(|symbol| symbol.path.clone())
 }
 
-fn find_in_symbol<'a>(symbol: &'a DocumentSymbol, line: usize) -> Option<&'a DocumentSymbol> {
-    if !symbol_contains_line(symbol, line) {
-        return None;
+fn flatten_document_symbols(
+    symbols: &[DocumentSymbol],
+    parent_components: &[String],
+) -> Vec<ScopePathRange> {
+    let mut flattened = Vec::new();
+    for symbol in symbols {
+        let mut components = parent_components.to_vec();
+        components.push(symbol.name.clone());
+        flattened.push(ScopePathRange {
+            path: ScopePath {
+                components: components.clone(),
+                separator: ScopeSeparator::Dot,
+            },
+            range: symbol.range.clone(),
+        });
+        flattened.extend(flatten_document_symbols(&symbol.children, &components));
     }
-    symbol
-        .children
-        .iter()
-        .find_map(|child| find_in_symbol(child, line))
-        .or(Some(symbol))
+    flattened
 }
 
-fn symbol_contains_line(symbol: &DocumentSymbol, line: usize) -> bool {
-    symbol.range.start.line <= line && line <= symbol.range.end.line
+fn symbol_information_components(symbol: &SymbolInformation) -> Vec<String> {
+    let mut components = symbol
+        .container_name
+        .as_deref()
+        .filter(|container_name| !container_name_looks_like_filename(container_name))
+        .map(split_scope_components)
+        .unwrap_or_default();
+    components.push(symbol.name.clone());
+    components
 }
 
-fn render_symbol_name(symbol: &DocumentSymbol) -> String {
-    match symbol.detail.as_deref() {
-        Some(detail) if !detail.trim().is_empty() => format!(" {} {}", symbol.name, detail),
-        _ => format!(" {}", symbol.name),
+fn container_name_looks_like_filename(container_name: &str) -> bool {
+    container_name.contains('/')
+        || container_name.contains('\\')
+        || container_name
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| !extension.is_empty() && extension.len() <= 5)
+}
+
+fn symbol_contains_line(range: &Range, line: usize) -> bool {
+    range.start.line <= line && line <= range.end.line
+}
+
+fn scope_path_for_ctags_tag(tag: &CtagsTag, path: &Path) -> ScopePath {
+    let separator = scope_separator_for_path(path);
+    let mut components = tag
+        .scope
+        .as_deref()
+        .map(split_scope_components)
+        .unwrap_or_else(|| match separator {
+            ScopeSeparator::Dot => split_scope_components(&tag.name),
+            ScopeSeparator::Markdown => vec![tag.name.clone()],
+        });
+    if components.last().map_or(true, |last| last != &tag.name) && tag.scope.is_some() {
+        components.push(tag.name.clone());
+    }
+    ScopePath {
+        components,
+        separator,
+    }
+}
+
+fn split_scope_components(scope: &str) -> Vec<String> {
+    scope
+        .split(['.', ':'])
+        .filter(|part| !part.is_empty())
+        .map(|part| part.trim_matches(':').to_string())
+        .collect()
+}
+
+fn scope_separator_for_path(path: &Path) -> ScopeSeparator {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("md" | "markdown") => ScopeSeparator::Markdown,
+        _ => ScopeSeparator::Dot,
     }
 }
 
 fn ctags_language_for_path(path: &Path) -> Option<&'static str> {
     match path.extension().and_then(|ext| ext.to_str()) {
+        Some("rs") => Some("Rust"),
+        Some("py") => Some("Python"),
+        Some("lua") => Some("Lua"),
+        Some("c" | "h") => Some("C"),
+        Some("cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx") => Some("C++"),
         Some("md" | "markdown") => Some("Markdown"),
         Some("toml") => Some("TOML"),
         _ => None,
@@ -495,16 +605,23 @@ fn ctags_language_for_path(path: &Path) -> Option<&'static str> {
 fn ctags_tag_is_scope_candidate(tag: &CtagsTag) -> bool {
     matches!(
         tag.kind.as_str(),
-        "table" | "chapter" | "section" | "subsection" | "subsubsection" | "l4subsection"
+        "table"
+            | "chapter"
+            | "section"
+            | "subsection"
+            | "subsubsection"
+            | "l4subsection"
             | "l5subsection"
+            | "struct"
+            | "class"
+            | "implementation"
+            | "method"
+            | "member"
+            | "function"
     )
 }
 
-fn render_ctags_tag_name(tag: &CtagsTag) -> String {
-    tag.name.clone()
-}
-
-fn resolve_yaml_scope(contents: &str, line_number: usize) -> Option<String> {
+fn resolve_yaml_scope(contents: &str, line_number: usize) -> Option<Vec<String>> {
     let mut stack: Vec<(usize, String)> = Vec::new();
     for (index, line) in contents.lines().enumerate() {
         let current_line = index + 1;
@@ -513,7 +630,10 @@ fn resolve_yaml_scope(contents: &str, line_number: usize) -> Option<String> {
             continue;
         }
         let indent = line.chars().take_while(|c| *c == ' ').count();
-        while stack.last().is_some_and(|(stack_indent, _)| *stack_indent >= indent) {
+        while stack
+            .last()
+            .is_some_and(|(stack_indent, _)| *stack_indent >= indent)
+        {
             stack.pop();
         }
 
@@ -528,12 +648,7 @@ fn resolve_yaml_scope(contents: &str, line_number: usize) -> Option<String> {
     if stack.is_empty() {
         None
     } else {
-        Some(
-            stack.into_iter()
-                .map(|(_, key)| key)
-                .collect::<Vec<_>>()
-                .join("."),
-        )
+        Some(stack.into_iter().map(|(_, key)| key).collect::<Vec<_>>())
     }
 }
 
@@ -584,55 +699,62 @@ mod tests {
     }
 
     impl ScopeProvider for StaticScopeProvider {
-        fn resolve(&mut self, path: &Path, line_number: usize) -> Option<String> {
+        fn resolve(&mut self, path: &Path, line_number: usize) -> Option<ScopePath> {
             self.scopes
                 .get(&(path.to_path_buf(), line_number))
                 .cloned()
                 .flatten()
+                .map(|scope| ScopePath {
+                    components: split_scope_components(scope.trim()),
+                    separator: ScopeSeparator::Dot,
+                })
         }
     }
 
     #[test]
     fn test_find_innermost_symbol_name_prefers_nested_symbol() {
-        let symbols = vec![DocumentSymbol {
-            name: "Outer".into(),
-            detail: None,
-            range: Range {
-                start: Position {
-                    line: 0,
-                    character: 0,
-                },
-                end: Position {
-                    line: 20,
-                    character: 0,
-                },
-            },
-            children: vec![DocumentSymbol {
-                name: "inner".into(),
-                detail: Some("(arg: i32)".into()),
+        let symbols = flatten_document_symbols(
+            &[DocumentSymbol {
+                name: "Outer".into(),
+                detail: None,
                 range: Range {
                     start: Position {
-                        line: 8,
+                        line: 0,
                         character: 0,
                     },
                     end: Position {
-                        line: 12,
+                        line: 20,
                         character: 0,
                     },
                 },
-                children: vec![],
+                children: vec![DocumentSymbol {
+                    name: "inner".into(),
+                    detail: Some("(arg: i32)".into()),
+                    range: Range {
+                        start: Position {
+                            line: 8,
+                            character: 0,
+                        },
+                        end: Position {
+                            line: 12,
+                            character: 0,
+                        },
+                    },
+                    children: vec![],
+                }],
             }],
-        }];
+            &[],
+        );
 
         assert_eq!(
-            find_innermost_symbol_name(&symbols, 9),
-            Some(" inner (arg: i32)".into())
+            find_innermost_scope_path(&symbols, 9).map(|scope| scope.render(2)),
+            Some(" Outer.inner".into())
         );
         assert_eq!(
-            find_innermost_symbol_name(&symbols, 3),
+            find_innermost_scope_path(&symbols, 3).map(|scope| scope.render(2)),
             Some(" Outer".into())
         );
-        assert_eq!(find_innermost_symbol_name(&symbols, 99), None);
+        assert_eq!(find_innermost_scope_path(&symbols, 99), None);
     }
 
     #[test]
@@ -663,11 +785,11 @@ mod tests {
         let symbols = parse_document_symbols_result(&result).unwrap();
 
         assert_eq!(
-            find_innermost_symbol_name(&symbols, 5),
+            find_innermost_scope_path(&symbols, 5).map(|scope| scope.render(2)),
             Some(" main".into())
         );
         assert_eq!(
-            find_innermost_symbol_name(&symbols, 1),
+            find_innermost_scope_path(&symbols, 1).map(|scope| scope.render(2)),
             Some(" helper".into())
         );
     }
@@ -681,8 +803,14 @@ mod tests {
 
         let mut provider = DirectCtagsScopeProvider::new("ctags".into());
 
-        assert_eq!(provider.resolve(&path, 4), Some(" Section".into()));
-        assert_eq!(provider.resolve(&path, 1), Some(" Title".into()));
+        assert_eq!(
+            provider.resolve(&path, 4).map(|scope| scope.render(2)),
+            Some(" Title > Section".into())
+        );
+        assert_eq!(
+            provider.resolve(&path, 1).map(|scope| scope.render(2)),
+            Some(" Title".into())
+        );
     }
 
     #[test]
@@ -698,17 +826,48 @@ mod tests {
 
         let mut provider = DirectCtagsScopeProvider::new("ctags".into());
 
-        assert_eq!(provider.resolve(&path, 5), Some(" tool.delta.nested".into()));
-        assert_eq!(provider.resolve(&path, 2), Some(" tool.delta".into()));
+        assert_eq!(
+            provider.resolve(&path, 5).map(|scope| scope.render(2)),
+            Some(" delta.nested".into())
+        );
+        assert_eq!(
+            provider.resolve(&path, 2).map(|scope| scope.render(2)),
+            Some(" tool.delta".into())
+        );
     }
 
     #[test]
     fn test_yaml_scope_resolution_uses_nested_key_path() {
         let yaml = "root:\n  child:\n    answer: 41\n";
 
-        assert_eq!(resolve_yaml_scope(yaml, 3), Some("root.child.answer".into()));
-        assert_eq!(resolve_yaml_scope(yaml, 2), Some("root.child".into()));
-        assert_eq!(resolve_yaml_scope(yaml, 1), Some("root".into()));
+        assert_eq!(
+            resolve_yaml_scope(yaml, 3),
+            Some(vec!["root".into(), "child".into(), "answer".into()])
+        );
+        assert_eq!(
+            resolve_yaml_scope(yaml, 2),
+            Some(vec!["root".into(), "child".into()])
+        );
+        assert_eq!(resolve_yaml_scope(yaml, 1), Some(vec!["root".into()]));
+    }
+
+    #[test]
+    fn test_direct_ctags_scope_provider_resolves_rust_parent_path() {
+        let root = std::env::temp_dir().join(format!("delta-rust-scope-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("mini.rs");
+        fs::write(
+            &path,
+            "struct HunkHeaderScopeResolver;\n\nimpl HunkHeaderScopeResolver {\n    fn from_config() {}\n}\n",
+        )
+        .unwrap();
+
+        let mut provider = DirectCtagsScopeProvider::new("ctags".into());
+
+        assert_eq!(
+            provider.resolve(&path, 4).map(|scope| scope.render(2)),
+            Some(" HunkHeaderScopeResolver.from_config".into())
+        );
     }
 
     #[test]

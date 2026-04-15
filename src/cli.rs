@@ -419,6 +419,16 @@ pub struct Opt {
     /// `textDocument/documentSymbol` requests.
     pub hunk_header_scope_command: String,
 
+    #[arg(
+        long = "hunk-header-scope-max-depth",
+        default_value = "2",
+        value_name = "N"
+    )]
+    /// Maximum number of scope path segments to display in scope-aware hunk headers.
+    ///
+    /// For example, with a depth of 2, delta may render `Type.method` instead of a longer path.
+    pub hunk_header_scope_max_depth: usize,
+
     #[arg(long = "hunk-label", default_value = "", value_name = "STRING")]
     /// Text to display before a hunk header.
     ///

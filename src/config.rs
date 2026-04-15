@@ -364,6 +364,7 @@ impl From<cli::Opt> for Config {
             hunk_header_scope_config: HunkHeaderScopeConfig {
                 enabled: opt.hunk_header_scope_aware,
                 command: opt.hunk_header_scope_command,
+                max_depth: opt.hunk_header_scope_max_depth,
             },
             hyperlinks: opt.hyperlinks,
             hyperlinks_commit_link_format: opt.hyperlinks_commit_link_format,

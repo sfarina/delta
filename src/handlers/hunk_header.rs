@@ -489,7 +489,7 @@ fn write_to_output_buffer(
 pub mod tests {
     use super::*;
     use crate::ansi::strip_ansi_codes;
-    use crate::handlers::hunk_header_scope::{HunkHeaderScopeResolver, ScopeProvider};
+    use crate::handlers::hunk_header_scope::{HunkHeaderScopeResolver, ScopePath, ScopeProvider};
     use crate::tests::integration_test_utils;
     use bytelines::ByteLines;
     use std::collections::HashMap;
@@ -502,11 +502,12 @@ pub mod tests {
     }
 
     impl ScopeProvider for StaticScopeProvider {
-        fn resolve(&mut self, path: &Path, line_number: usize) -> Option<String> {
+        fn resolve(&mut self, path: &Path, line_number: usize) -> Option<ScopePath> {
             self.scopes
                 .get(&(path.to_path_buf(), line_number))
                 .cloned()
                 .flatten()
+                .map(|scope| ScopePath::dot(vec![scope.trim().to_string()]))
         }
     }
 
