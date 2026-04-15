@@ -57,6 +57,7 @@ struct CtagsLspScopeProvider {
     command: String,
     client: Option<LspClient>,
     disabled: bool,
+    workspace_root: Option<PathBuf>,
     symbols_by_path: HashMap<PathBuf, Option<Vec<DocumentSymbol>>>,
 }
 
@@ -66,16 +67,23 @@ impl CtagsLspScopeProvider {
             command,
             client: None,
             disabled: false,
+            workspace_root: None,
             symbols_by_path: HashMap::new(),
         }
     }
 
-    fn client(&mut self) -> Option<&mut LspClient> {
+    fn client(&mut self, path: &Path) -> Option<&mut LspClient> {
         if self.disabled {
             return None;
         }
+        let workspace_root = path.parent()?.to_path_buf();
+        if self.workspace_root.as_ref() != Some(&workspace_root) {
+            self.client = None;
+            self.workspace_root = Some(workspace_root.clone());
+            self.symbols_by_path.clear();
+        }
         if self.client.is_none() {
-            self.client = match LspClient::start(&self.command) {
+            self.client = match LspClient::start(&self.command, &workspace_root) {
                 Some(client) => Some(client),
                 None => {
                     self.disabled = true;
@@ -91,7 +99,7 @@ impl CtagsLspScopeProvider {
             return cached.clone();
         }
 
-        let result = match self.client() {
+        let result = match self.client(path) {
             Some(client) => client.document_symbols(path),
             None => None,
         };
@@ -117,7 +125,7 @@ struct LspClient {
 }
 
 impl LspClient {
-    fn start(command: &str) -> Option<Self> {
+    fn start(command: &str, workspace_root: &Path) -> Option<Self> {
         let mut command_parts = shell_words::split(command)
             .ok()
             .filter(|parts| !parts.is_empty());
@@ -143,12 +151,13 @@ impl LspClient {
             next_id: 1,
         };
 
-        client.initialize()?;
+        client.initialize(workspace_root)?;
         Some(client)
     }
 
-    fn initialize(&mut self) -> Option<()> {
+    fn initialize(&mut self, workspace_root: &Path) -> Option<()> {
         let id = self.next_request_id();
+        let root_uri = path_to_file_uri(workspace_root)?;
         self.write_message(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -159,7 +168,11 @@ impl LspClient {
                     "name": "delta",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "rootUri": serde_json::Value::Null,
+                "rootUri": root_uri,
+                "workspaceFolders": [{
+                    "uri": root_uri,
+                    "name": workspace_root.file_name().and_then(|name| name.to_str()).unwrap_or("delta"),
+                }],
                 "capabilities": {}
             }
         }))?;
@@ -185,15 +198,7 @@ impl LspClient {
         if result.is_null() {
             return None;
         }
-        if result.as_array().is_some_and(|symbols| {
-            symbols
-                .first()
-                .is_some_and(|symbol| symbol.get("range").is_some())
-        }) {
-            serde_json::from_value(result.clone()).ok()
-        } else {
-            None
-        }
+        parse_document_symbols_result(result)
     }
 
     fn next_request_id(&mut self) -> u64 {
@@ -278,14 +283,65 @@ struct Position {
     character: usize,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct SymbolInformation {
+    name: String,
+    #[serde(default, rename = "containerName")]
+    container_name: Option<String>,
+    location: SymbolLocation,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct SymbolLocation {
+    range: Range,
+}
+
+fn parse_document_symbols_result(result: &Value) -> Option<Vec<DocumentSymbol>> {
+    let symbols = result.as_array()?;
+    let first_symbol = symbols.first()?;
+
+    if first_symbol.get("range").is_some() {
+        serde_json::from_value(result.clone()).ok()
+    } else if first_symbol.get("location").is_some() {
+        let mut symbol_information: Vec<SymbolInformation> =
+            serde_json::from_value(result.clone()).ok()?;
+        symbol_information.sort_by_key(|symbol| {
+            (
+                symbol.location.range.start.line,
+                symbol.location.range.start.character,
+            )
+        });
+        Some(
+            symbol_information
+                .iter()
+                .enumerate()
+                .map(|(index, symbol)| DocumentSymbol {
+                    name: symbol.name.clone(),
+                    detail: None,
+                    range: Range {
+                        start: symbol.location.range.start.clone(),
+                        end: Position {
+                            line: symbol_information
+                                .get(index + 1)
+                                .map(|next| next.location.range.start.line.saturating_sub(1))
+                                .unwrap_or(usize::MAX),
+                            character: usize::MAX,
+                        },
+                    },
+                    children: vec![],
+                })
+                .collect(),
+        )
+    } else {
+        None
+    }
+}
+
 fn find_innermost_symbol_name(symbols: &[DocumentSymbol], line: usize) -> Option<String> {
     symbols
         .iter()
         .find_map(|symbol| find_in_symbol(symbol, line))
-        .map(|symbol| match symbol.detail.as_deref() {
-            Some(detail) if !detail.trim().is_empty() => format!(" {} {}", symbol.name, detail),
-            _ => format!(" {}", symbol.name),
-        })
+        .map(render_symbol_name)
 }
 
 fn find_in_symbol<'a>(symbol: &'a DocumentSymbol, line: usize) -> Option<&'a DocumentSymbol> {
@@ -301,6 +357,13 @@ fn find_in_symbol<'a>(symbol: &'a DocumentSymbol, line: usize) -> Option<&'a Doc
 
 fn symbol_contains_line(symbol: &DocumentSymbol, line: usize) -> bool {
     symbol.range.start.line <= line && line <= symbol.range.end.line
+}
+
+fn render_symbol_name(symbol: &DocumentSymbol) -> String {
+    match symbol.detail.as_deref() {
+        Some(detail) if !detail.trim().is_empty() => format!(" {} {}", symbol.name, detail),
+        _ => format!(" {}", symbol.name),
+    }
 }
 
 fn path_to_file_uri(path: &Path) -> Option<String> {
@@ -390,6 +453,43 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_document_symbols_result_accepts_symbol_information() {
+        let result = serde_json::json!([
+            {
+                "name": "helper",
+                "containerName": "mini.c",
+                "location": {
+                    "range": {
+                        "start": { "line": 0, "character": 4 },
+                        "end": { "line": 0, "character": 10 }
+                    }
+                }
+            },
+            {
+                "name": "main",
+                "containerName": "mini.c",
+                "location": {
+                    "range": {
+                        "start": { "line": 4, "character": 4 },
+                        "end": { "line": 4, "character": 8 }
+                    }
+                }
+            }
+        ]);
+
+        let symbols = parse_document_symbols_result(&result).unwrap();
+
+        assert_eq!(
+            find_innermost_symbol_name(&symbols, 5),
+            Some(" main".into())
+        );
+        assert_eq!(
+            find_innermost_symbol_name(&symbols, 1),
+            Some(" helper".into())
+        );
+    }
+
+    #[test]
     fn test_percent_encode_file_uri_path() {
         assert_eq!(
             percent_encode_file_uri_path("/tmp/with spaces.rs"),
@@ -409,7 +509,7 @@ mod tests {
             HunkHeaderScopeResolver::for_testing(Box::new(StaticScopeProvider { scopes }));
 
         assert_eq!(
-            resolver.resolve("Cargo.toml", 1, &config),
+            resolver.resolve(path.to_string_lossy().as_ref(), 1, &config),
             Some(" Cargo".into())
         );
     }

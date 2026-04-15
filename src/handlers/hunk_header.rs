@@ -25,7 +25,9 @@ use super::draw;
 use crate::config::{
     Config, HunkHeaderIncludeCodeFragment, HunkHeaderIncludeFilePath, HunkHeaderIncludeLineNumber,
 };
-use crate::delta::{self, DiffType, InMergeConflict, MergeParents, State, StateMachine};
+use crate::delta::{
+    self, DiffType, InMergeConflict, MergeParents, PendingScopeAwareHunkHeader, State, StateMachine,
+};
 use crate::paint::{self, BgShouldFill, Painter, StyleSectionSpecifier};
 use crate::style::{DecorationStyle, Style};
 use lazy_static::lazy_static;
@@ -33,8 +35,8 @@ use regex::Regex;
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct ParsedHunkHeader {
-    code_fragment: String,
-    line_numbers_and_hunk_lengths: Vec<(usize, usize)>,
+    pub(crate) code_fragment: String,
+    pub(crate) line_numbers_and_hunk_lengths: Vec<(usize, usize)>,
 }
 
 pub enum HunkHeaderIncludeHunkLabel {
@@ -115,6 +117,15 @@ impl StateMachine<'_> {
         }
         let mut handled_line = false;
         if let Some(parsed_hunk_header) = parse_hunk_header(&self.line) {
+            let pending_scope_aware_hunk_header = if self.config.hunk_header_scope_config.enabled {
+                PendingScopeAwareHunkHeader::from_parsed_hunk_header(
+                    &parsed_hunk_header,
+                    &self.line,
+                    &self.raw_line,
+                )
+            } else {
+                None
+            };
             let diff_type = match &self.state {
                 DiffHeader(Combined(MergeParents::Unknown, InMergeConflict::No)) => {
                     // https://git-scm.com/docs/git-diff#_combined_diff_format
@@ -142,6 +153,9 @@ impl StateMachine<'_> {
                 self.line.clone(),
                 self.raw_line.clone(),
             );
+            if self.config.hunk_header_scope_config.enabled {
+                self.pending_scope_aware_hunk_header = pending_scope_aware_hunk_header;
+            }
             handled_line = true;
         }
         Ok(handled_line)
@@ -153,6 +167,7 @@ impl StateMachine<'_> {
         parsed_hunk_header: &ParsedHunkHeader,
         line: &str,
         raw_line: &str,
+        scope_line_number_override: Option<usize>,
     ) -> std::io::Result<bool> {
         self.painter.paint_buffered_minus_and_plus_lines();
         self.painter.set_highlighter();
@@ -182,7 +197,7 @@ impl StateMachine<'_> {
                 writeln!(self.painter.writer)?;
             }
             let code_fragment = self
-                .resolved_hunk_header_code_fragment(parsed_hunk_header)
+                .resolved_hunk_header_code_fragment(parsed_hunk_header, scope_line_number_override)
                 .unwrap_or_else(|| code_fragment.clone());
 
             write_line_of_code_with_optional_path_and_line_number(
@@ -214,25 +229,33 @@ impl StateMachine<'_> {
     fn resolved_hunk_header_code_fragment(
         &mut self,
         parsed_hunk_header: &ParsedHunkHeader,
+        scope_line_number_override: Option<usize>,
     ) -> Option<String> {
         if !self.config.hunk_header_scope_config.enabled {
             return None;
         }
 
-        let plus_line_number = parsed_hunk_header
-            .line_numbers_and_hunk_lengths
-            .last()
-            .map(|(line_number, _)| *line_number)?;
+        let plus_line_number = scope_line_number_override.unwrap_or(
+            parsed_hunk_header
+                .line_numbers_and_hunk_lengths
+                .last()
+                .map(|(line_number, _)| *line_number)
+                .unwrap_or(0),
+        );
+        if plus_line_number == 0 {
+            return Some(String::new());
+        }
         let display_file = if self.plus_file == "/dev/null" {
             &self.minus_file
         } else {
             &self.plus_file
         };
+        let config = self.config;
 
         Some(
             self.hunk_header_scope_resolver
                 .as_mut()
-                .and_then(|resolver| resolver.resolve(display_file, plus_line_number, self.config))
+                .and_then(|resolver| resolver.resolve(display_file, plus_line_number, config))
                 .unwrap_or_default(),
         )
     }
@@ -468,7 +491,10 @@ pub mod tests {
     use crate::ansi::strip_ansi_codes;
     use crate::handlers::hunk_header_scope::{HunkHeaderScopeResolver, ScopeProvider};
     use crate::tests::integration_test_utils;
+    use bytelines::ByteLines;
     use std::collections::HashMap;
+    use std::fs;
+    use std::io::Cursor;
     use std::path::{Path, PathBuf};
 
     struct StaticScopeProvider {
@@ -712,17 +738,18 @@ pub mod tests {
     fn test_resolved_hunk_header_code_fragment_uses_scope_provider() {
         let config = integration_test_utils::make_config_from_args(&["--hunk-header-scope-aware"]);
         let parsed_hunk_header = parse_hunk_header("@@ -1,2 +1,2 @@ fn raw_hint()\n").unwrap();
-        let mut machine = StateMachine::new(&mut std::io::sink(), &config);
+        let mut sink = std::io::sink();
+        let mut machine = StateMachine::new(&mut sink, &config);
         let path = std::env::current_dir().unwrap().join("Cargo.toml");
         let mut scopes = HashMap::new();
-        scopes.insert((path, 1), Some(" CargoManifest".into()));
-        machine.plus_file = "Cargo.toml".into();
+        scopes.insert((path.clone(), 1), Some(" CargoManifest".into()));
+        machine.plus_file = path.to_string_lossy().into_owned();
         machine.hunk_header_scope_resolver = Some(HunkHeaderScopeResolver::for_testing(Box::new(
             StaticScopeProvider { scopes },
         )));
 
         assert_eq!(
-            machine.resolved_hunk_header_code_fragment(&parsed_hunk_header),
+            machine.resolved_hunk_header_code_fragment(&parsed_hunk_header, None),
             Some(" CargoManifest".into())
         );
     }
@@ -731,8 +758,13 @@ pub mod tests {
     fn test_resolved_hunk_header_code_fragment_is_empty_when_scope_missing() {
         let config = integration_test_utils::make_config_from_args(&["--hunk-header-scope-aware"]);
         let parsed_hunk_header = parse_hunk_header("@@ -1,2 +1,2 @@ fn raw_hint()\n").unwrap();
-        let mut machine = StateMachine::new(&mut std::io::sink(), &config);
-        machine.plus_file = "Cargo.toml".into();
+        let mut sink = std::io::sink();
+        let mut machine = StateMachine::new(&mut sink, &config);
+        machine.plus_file = std::env::current_dir()
+            .unwrap()
+            .join("Cargo.toml")
+            .to_string_lossy()
+            .into_owned();
         machine.hunk_header_scope_resolver = Some(HunkHeaderScopeResolver::for_testing(Box::new(
             StaticScopeProvider {
                 scopes: HashMap::new(),
@@ -740,9 +772,56 @@ pub mod tests {
         )));
 
         assert_eq!(
-            machine.resolved_hunk_header_code_fragment(&parsed_hunk_header),
+            machine.resolved_hunk_header_code_fragment(&parsed_hunk_header, None),
             Some(String::new())
         );
+    }
+
+    #[test]
+    fn test_scope_aware_hunk_header_uses_first_changed_line_in_c_hunk() {
+        let mut config = integration_test_utils::make_config_from_args(&[
+            "--hunk-header-scope-aware",
+            "--hunk-header-decoration-style",
+            "omit",
+            "--hunk-header-style",
+            "line-number",
+        ]);
+        let repo_root =
+            std::env::temp_dir().join(format!("delta-hunk-header-c-scope-{}", std::process::id()));
+        fs::create_dir_all(&repo_root).unwrap();
+        fs::write(repo_root.join("mini.c"), "int main(void) { return 0; }\n").unwrap();
+        config.cwd_of_delta_process = Some(repo_root.clone());
+        config.cwd_of_user_shell_process = Some(repo_root.clone());
+
+        let target_path = repo_root.join("mini.c");
+        let mut scopes = HashMap::new();
+        scopes.insert((target_path, 4), Some(" helper".into()));
+        scopes.insert((repo_root.join("mini.c"), 6), Some(" main".into()));
+
+        let input = "\
+diff --git a/mini.c b/mini.c
+index 1111111..2222222 100644
+--- a/mini.c
++++ b/mini.c
+@@ -4,5 +4,6 @@ int helper(void) {
+ int main(void) {
+     int x = helper();
++    x += 41;
+     return x;
+ }
+";
+        let mut output = Vec::new();
+        let mut machine = StateMachine::new(&mut output, &config);
+        machine.hunk_header_scope_resolver = Some(HunkHeaderScopeResolver::for_testing(Box::new(
+            StaticScopeProvider { scopes },
+        )));
+        machine
+            .consume_test(ByteLines::new(Cursor::new(input.as_bytes())))
+            .unwrap();
+
+        let output = strip_ansi_codes(std::str::from_utf8(&output).unwrap());
+        assert!(output.contains("4: main "), "{}", output);
+        assert!(!output.contains("4: helper "), "{}", output);
     }
 
     const GIT_LOG_OUTPUT_WITH_NOT_A_HUNK_HEADER: &str = "\

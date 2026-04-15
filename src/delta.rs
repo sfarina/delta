@@ -114,6 +114,36 @@ pub struct StateMachine<'a> {
     pub blame_key_colors: HashMap<String, String>,
     pub minus_line_counter: AmbiguousDiffMinusCounter,
     pub hunk_header_scope_resolver: Option<HunkHeaderScopeResolver>,
+    pub pending_scope_aware_hunk_header: Option<PendingScopeAwareHunkHeader>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingScopeAwareHunkHeader {
+    pub parsed_hunk_header: ParsedHunkHeader,
+    pub line: String,
+    pub raw_line: String,
+    pub plus_line_number: usize,
+    pub buffered_zero_lines: Vec<(String, State)>,
+}
+
+impl PendingScopeAwareHunkHeader {
+    pub fn from_parsed_hunk_header(
+        parsed_hunk_header: &ParsedHunkHeader,
+        line: &str,
+        raw_line: &str,
+    ) -> Option<Self> {
+        let plus_line_number = parsed_hunk_header
+            .line_numbers_and_hunk_lengths
+            .last()
+            .map(|(line_number, _)| *line_number)?;
+        Some(Self {
+            parsed_hunk_header: parsed_hunk_header.clone(),
+            line: line.to_string(),
+            raw_line: raw_line.to_string(),
+            plus_line_number,
+            buffered_zero_lines: Vec::new(),
+        })
+    }
 }
 
 pub fn delta<I>(lines: ByteLines<I>, writer: &mut dyn Write, config: &Config) -> std::io::Result<()>
@@ -143,6 +173,7 @@ impl<'a> StateMachine<'a> {
             blame_key_colors: HashMap::new(),
             minus_line_counter: AmbiguousDiffMinusCounter::not_needed(),
             hunk_header_scope_resolver: HunkHeaderScopeResolver::from_config(config),
+            pending_scope_aware_hunk_header: None,
         }
     }
 
@@ -190,6 +221,14 @@ impl<'a> StateMachine<'a> {
         self.painter.paint_buffered_minus_and_plus_lines();
         self.painter.emit()?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn consume_test<I>(&mut self, lines: ByteLines<I>) -> std::io::Result<()>
+    where
+        I: BufRead,
+    {
+        self.consume(lines)
     }
 
     fn ingest_line(&mut self, raw_line_bytes: &[u8]) {

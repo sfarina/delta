@@ -75,10 +75,44 @@ impl StateMachine<'_> {
         {
             self.painter.paint_buffered_minus_and_plus_lines();
         }
-        if let State::HunkHeader(_, parsed_hunk_header, line, raw_line) = &self.state.clone() {
-            self.emit_hunk_header_line(parsed_hunk_header, line, raw_line)?;
+        let next_state = new_line_state(&self.line, &self.raw_line, &self.state, self.config);
+        if let Some(pending_hunk_header) = self.pending_scope_aware_hunk_header.as_mut() {
+            match &next_state {
+                Some(HunkZero(diff_type, raw_line)) => {
+                    let n_parents = if is_word_diff() {
+                        0
+                    } else {
+                        diff_type.n_parents()
+                    };
+                    let line = prepare(&self.line, n_parents, self.config);
+                    let state = State::HunkZero(diff_type.clone(), raw_line.clone());
+                    pending_hunk_header
+                        .buffered_zero_lines
+                        .push((line, state.clone()));
+                    pending_hunk_header.plus_line_number += 1;
+                    self.state = state;
+                    self.painter.emit()?;
+                    return Ok(true);
+                }
+                Some(HunkMinus(_, _)) | Some(HunkPlus(_, _)) => {
+                    let pending_hunk_header = self.pending_scope_aware_hunk_header.take().unwrap();
+                    self.emit_hunk_header_line(
+                        &pending_hunk_header.parsed_hunk_header,
+                        &pending_hunk_header.line,
+                        &pending_hunk_header.raw_line,
+                        Some(pending_hunk_header.plus_line_number),
+                    )?;
+                    for (line, state) in pending_hunk_header.buffered_zero_lines {
+                        self.painter.paint_zero_line(&line, state);
+                    }
+                }
+                _ => {}
+            }
+        } else if let State::HunkHeader(_, parsed_hunk_header, line, raw_line) = &self.state.clone()
+        {
+            self.emit_hunk_header_line(parsed_hunk_header, line, raw_line, None)?;
         }
-        self.state = match new_line_state(&self.line, &self.raw_line, &self.state, self.config) {
+        self.state = match next_state {
             Some(HunkMinus(diff_type, raw_line)) => {
                 if let HunkPlus(_, _) = self.state {
                     // We have just entered a new subhunk; process the previous one

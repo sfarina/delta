@@ -164,6 +164,8 @@ pub fn set_options(
             hunk_header_decoration_style,
             hunk_header_file_style,
             hunk_header_line_number_style,
+            hunk_header_scope_aware,
+            hunk_header_scope_command,
             hunk_header_style,
             hyperlinks,
             hyperlinks_commit_link_format,
