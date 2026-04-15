@@ -26,9 +26,13 @@ impl HunkHeaderScopeResolver {
         }
 
         Some(Self {
-            provider: Box::new(CtagsLspScopeProvider::new(
-                config.hunk_header_scope_config.command.clone(),
-            )),
+            provider: Box::new(ChainScopeProvider::new(vec![
+                Box::new(CtagsLspScopeProvider::new(
+                    config.hunk_header_scope_config.command.clone(),
+                )),
+                Box::new(DirectCtagsScopeProvider::new("ctags".into())),
+                Box::new(YamlScopeProvider),
+            ])),
         })
     }
 
@@ -51,6 +55,24 @@ impl HunkHeaderScopeResolver {
 
 pub trait ScopeProvider {
     fn resolve(&mut self, path: &Path, line_number: usize) -> Option<String>;
+}
+
+struct ChainScopeProvider {
+    providers: Vec<Box<dyn ScopeProvider>>,
+}
+
+impl ChainScopeProvider {
+    fn new(providers: Vec<Box<dyn ScopeProvider>>) -> Self {
+        Self { providers }
+    }
+}
+
+impl ScopeProvider for ChainScopeProvider {
+    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<String> {
+        self.providers
+            .iter_mut()
+            .find_map(|provider| provider.resolve(path, line_number))
+    }
 }
 
 struct CtagsLspScopeProvider {
@@ -114,6 +136,91 @@ impl ScopeProvider for CtagsLspScopeProvider {
         let target_line = line_number.saturating_sub(1);
         let symbols = self.fetch_symbols(path)?;
         find_innermost_symbol_name(&symbols, target_line)
+    }
+}
+
+struct DirectCtagsScopeProvider {
+    command: String,
+    tags_by_path: HashMap<PathBuf, Option<Vec<CtagsTag>>>,
+}
+
+impl DirectCtagsScopeProvider {
+    fn new(command: String) -> Self {
+        Self {
+            command,
+            tags_by_path: HashMap::new(),
+        }
+    }
+
+    fn fetch_tags(&mut self, path: &Path) -> Option<Vec<CtagsTag>> {
+        if let Some(cached) = self.tags_by_path.get(path) {
+            return cached.clone();
+        }
+
+        let result = self.run_ctags(path);
+        self.tags_by_path.insert(path.to_path_buf(), result.clone());
+        result
+    }
+
+    fn run_ctags(&self, path: &Path) -> Option<Vec<CtagsTag>> {
+        let language = ctags_language_for_path(path)?;
+        let output = Command::new(&self.command)
+            .arg("--output-format=json")
+            .arg("--fields=+nK")
+            .arg("--extras=-F")
+            .arg(format!("--languages={language}"))
+            .arg(path)
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+
+        let mut tags = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .filter_map(|line| serde_json::from_slice::<CtagsTag>(line).ok())
+            .collect::<Vec<_>>();
+        if tags.is_empty() {
+            return None;
+        }
+        tags.sort_by_key(|tag| tag.line);
+        Some(tags)
+    }
+}
+
+impl ScopeProvider for DirectCtagsScopeProvider {
+    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<String> {
+        let tags = self.fetch_tags(path)?;
+        let target_line = line_number;
+        tags.iter()
+            .enumerate()
+            .filter(|(_, tag)| tag.line <= target_line)
+            .map(|(index, tag)| {
+                let next_start = tags.get(index + 1).map(|next| next.line).unwrap_or(usize::MAX);
+                (tag, next_start)
+            })
+            .filter(|(tag, next_start)| target_line < *next_start || tag.line == target_line)
+            .filter(|(tag, _)| ctags_tag_is_scope_candidate(tag))
+            .max_by_key(|(tag, _)| tag.line)
+            .map(|(tag, _)| format!(" {}", render_ctags_tag_name(tag)))
+    }
+}
+
+struct YamlScopeProvider;
+
+impl ScopeProvider for YamlScopeProvider {
+    fn resolve(&mut self, path: &Path, line_number: usize) -> Option<String> {
+        if !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("yaml" | "yml")
+        ) {
+            return None;
+        }
+        let contents = std::fs::read_to_string(path).ok()?;
+        resolve_yaml_scope(&contents, line_number).map(|scope| format!(" {}", scope))
     }
 }
 
@@ -296,6 +403,17 @@ struct SymbolLocation {
     range: Range,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct CtagsTag {
+    name: String,
+    line: usize,
+    kind: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default, rename = "scopeKind")]
+    scope_kind: Option<String>,
+}
+
 fn parse_document_symbols_result(result: &Value) -> Option<Vec<DocumentSymbol>> {
     let symbols = result.as_array()?;
     let first_symbol = symbols.first()?;
@@ -366,6 +484,70 @@ fn render_symbol_name(symbol: &DocumentSymbol) -> String {
     }
 }
 
+fn ctags_language_for_path(path: &Path) -> Option<&'static str> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("md" | "markdown") => Some("Markdown"),
+        Some("toml") => Some("TOML"),
+        _ => None,
+    }
+}
+
+fn ctags_tag_is_scope_candidate(tag: &CtagsTag) -> bool {
+    matches!(
+        tag.kind.as_str(),
+        "table" | "chapter" | "section" | "subsection" | "subsubsection" | "l4subsection"
+            | "l5subsection"
+    )
+}
+
+fn render_ctags_tag_name(tag: &CtagsTag) -> String {
+    tag.name.clone()
+}
+
+fn resolve_yaml_scope(contents: &str, line_number: usize) -> Option<String> {
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    for (index, line) in contents.lines().enumerate() {
+        let current_line = index + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.chars().take_while(|c| *c == ' ').count();
+        while stack.last().is_some_and(|(stack_indent, _)| *stack_indent >= indent) {
+            stack.pop();
+        }
+
+        if let Some(key) = parse_yaml_key(trimmed) {
+            stack.push((indent, key));
+        }
+
+        if current_line >= line_number {
+            break;
+        }
+    }
+    if stack.is_empty() {
+        None
+    } else {
+        Some(
+            stack.into_iter()
+                .map(|(_, key)| key)
+                .collect::<Vec<_>>()
+                .join("."),
+        )
+    }
+}
+
+fn parse_yaml_key(trimmed: &str) -> Option<String> {
+    let trimmed = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+    let (key, _) = trimmed.split_once(':')?;
+    let key = key.trim();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key.to_string())
+    }
+}
+
 fn path_to_file_uri(path: &Path) -> Option<String> {
     let path = path.canonicalize().ok()?;
     #[cfg(windows)]
@@ -395,6 +577,7 @@ fn percent_encode_file_uri_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     struct StaticScopeProvider {
         scopes: HashMap<(PathBuf, usize), Option<String>>,
@@ -487,6 +670,45 @@ mod tests {
             find_innermost_symbol_name(&symbols, 1),
             Some(" helper".into())
         );
+    }
+
+    #[test]
+    fn test_direct_ctags_scope_provider_resolves_markdown_sections() {
+        let root = std::env::temp_dir().join(format!("delta-md-scope-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("mini.md");
+        fs::write(&path, "# Title\n\n## Section\n\nSome text.\n").unwrap();
+
+        let mut provider = DirectCtagsScopeProvider::new("ctags".into());
+
+        assert_eq!(provider.resolve(&path, 4), Some(" Section".into()));
+        assert_eq!(provider.resolve(&path, 1), Some(" Title".into()));
+    }
+
+    #[test]
+    fn test_direct_ctags_scope_provider_resolves_toml_tables() {
+        let root = std::env::temp_dir().join(format!("delta-toml-scope-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("mini.toml");
+        fs::write(
+            &path,
+            "[tool.delta]\nmode = \"test\"\n\n[tool.delta.nested]\nanswer = 41\n",
+        )
+        .unwrap();
+
+        let mut provider = DirectCtagsScopeProvider::new("ctags".into());
+
+        assert_eq!(provider.resolve(&path, 5), Some(" tool.delta.nested".into()));
+        assert_eq!(provider.resolve(&path, 2), Some(" tool.delta".into()));
+    }
+
+    #[test]
+    fn test_yaml_scope_resolution_uses_nested_key_path() {
+        let yaml = "root:\n  child:\n    answer: 41\n";
+
+        assert_eq!(resolve_yaml_scope(yaml, 3), Some("root.child.answer".into()));
+        assert_eq!(resolve_yaml_scope(yaml, 2), Some("root.child".into()));
+        assert_eq!(resolve_yaml_scope(yaml, 1), Some("root".into()));
     }
 
     #[test]
